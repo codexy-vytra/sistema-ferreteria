@@ -1,0 +1,259 @@
+@import 'tailwindcss';
+
+/*
+ * Sistema de diseño — Ferretería La Estación
+ *
+ * Estilo suizo: rejilla, contraste alto, nada decorativo. Es una herramienta de
+ * trabajo que se mira de reojo, a un metro, con un cliente enfrente; cada cosa
+ * que no ayuda a leer un precio más rápido, estorba.
+ *
+ * Los colores se definen una sola vez como tokens semánticos (`--color-fondo`,
+ * no `--color-gris-100`). El tema oscuro redefine los MISMOS tokens, así que
+ * ningún componente necesita saber en qué tema está.
+ */
+
+@theme static {
+  /* ── Color: valores del tema claro ─────────────────────────────────── */
+  --color-fondo: oklch(0.975 0.002 250);
+  --color-superficie: oklch(1 0 0);
+  --color-superficie-2: oklch(0.965 0.003 250);
+  /*
+   * El renglón en blanco que separa dos grupos de la lista.
+   *
+   * Va MÁS OSCURO que las filas, no más claro. En el papel el hueco es
+   * blanco porque los renglones están pintados, pero acá las dos variantes
+   * de fila ya viven entre 0,96 y 1 de brillo: un hueco blanco es
+   * exactamente el color de una de ellas y se lee como una fila vacía más.
+   * Bajándolo queda abajo de las dos y se ve como lo que es, un hundido
+   * entre dos grupos. Sin nada de color, para que no se confunda con el
+   * tinte de ninguna sección.
+   */
+  --color-hueco: oklch(0.945 0.004 250);
+  --color-borde: oklch(0.9 0.006 250);
+  --color-borde-fuerte: oklch(0.82 0.008 250);
+
+  --color-texto: oklch(0.21 0.02 255);
+  /* Contraste 4,8:1 sobre superficie: el mínimo accesible con margen. */
+  --color-texto-suave: oklch(0.46 0.015 255);
+
+  --color-acento: oklch(0.52 0.19 255);
+  --color-acento-suave: oklch(0.95 0.03 255);
+  --color-sobre-acento: oklch(1 0 0);
+
+  --color-exito: oklch(0.52 0.14 150);
+  --color-alerta: oklch(0.58 0.14 70);
+  --color-error: oklch(0.54 0.21 25);
+
+  /*
+   * Los dos precios se distinguen por color, no por tamanio.
+   *
+   * El de contado en verde y el de lista en azul: la pregunta del mostrador es
+   * siempre "cuanto es en efectivo", y el ojo tiene que ir ahi sin leer el
+   * encabezado de la columna. El costo queda en gris, que es informacion
+   * interna y no deberia competir.
+   *
+   * Van bien oscuros. Al principio estaban en 0,45 de claridad, que pasa el
+   * 4,5:1 de la norma y aun asi se leia flojo: la cifra se mira de reojo y a
+   * un metro, que es desde donde se mira en el mostrador, y ahi el minimo
+   * accesible no alcanza. Con estos pasan holgado el 7:1.
+   */
+  --color-efectivo: oklch(0.38 0.14 152);
+  --color-lista: oklch(0.39 0.16 255);
+
+  /* ── Espaciado denso, de panel de control ──────────────────────────── */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+
+  /* ── Medidas del armazón ───────────────────────────────────────────── */
+  --ancho-barra: 15rem;
+  --ancho-barra-plegada: 3.75rem;
+  --alto-encabezado: 3.25rem;
+}
+
+/*
+ * Tema oscuro.
+ *
+ * Se activa por el atributo `data-tema` y no por `prefers-color-scheme` a
+ * secas: así la persona puede elegir, y "seguir el sistema" es una opción más
+ * que el script del arranque resuelve a `claro` u `oscuro`.
+ *
+ * Los fondos no son negro puro: sobre negro absoluto el texto blanco vibra y
+ * cansa la vista en una jornada entera.
+ */
+[data-tema='oscuro'] {
+  --color-fondo: oklch(0.17 0.012 255);
+  --color-superficie: oklch(0.215 0.013 255);
+  --color-superficie-2: oklch(0.255 0.013 255);
+  /* Lo mismo en oscuro, y para el mismo lado: más oscuro que el fondo de
+     la pantalla, que ya es más oscuro que las filas. */
+  --color-hueco: oklch(0.13 0.012 255);
+  --color-borde: oklch(0.31 0.013 255);
+  --color-borde-fuerte: oklch(0.4 0.015 255);
+
+  --color-texto: oklch(0.97 0.002 255);
+  --color-texto-suave: oklch(0.72 0.012 255);
+
+  --color-acento: oklch(0.7 0.16 255);
+  --color-acento-suave: oklch(0.3 0.06 255);
+  --color-sobre-acento: oklch(0.17 0.012 255);
+
+  --color-exito: oklch(0.72 0.15 150);
+  --color-alerta: oklch(0.78 0.14 75);
+  --color-error: oklch(0.7 0.18 25);
+
+  /* En oscuro se suben la claridad y se baja el croma: el mismo verde del tema
+     claro sobre fondo oscuro vibra y cansa la vista en una jornada entera. */
+  --color-efectivo: oklch(0.78 0.15 152);
+  --color-lista: oklch(0.74 0.13 255);
+
+}
+
+html,
+body {
+  background: var(--color-fondo);
+  color: var(--color-texto);
+}
+
+body {
+  /* El cambio de tema no tiene por qué ser un parpadeo. */
+  transition:
+    background-color 150ms ease,
+    color 150ms ease;
+}
+
+/*
+ * Números tabulares en todo lo que sea una cifra.
+ *
+ * Sin esto, una columna de precios queda con las comas bailando y hay que leer
+ * cada renglón entero para compararlos.
+ */
+.tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum';
+}
+
+/* Foco visible y consistente: se navega con teclado, no con el mouse. */
+:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-acento);
+  outline-offset: 2px;
+  border-radius: 0.375rem;
+}
+
+/* Quien pidió menos movimiento, recibe menos movimiento. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/*
+ * La barra de scroll, fina y del color del tema.
+ *
+ * La lista de precios es una sola barra de 7.500 renglones y la del
+ * navegador, gris y ancha, se lleva un pedazo de pantalla que es ancho de
+ * columna. Fina ocupa menos y, al usar el color de acento, se ve dónde está
+ * uno parado sin tener que mirarla.
+ *
+ * Se declara de las dos formas que entienden los navegadores: la estándar
+ * (`scrollbar-width`) y la de WebKit, que es la que de verdad respeta Chrome
+ * cuando hay que fijar un ancho.
+ */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-acento) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--color-acento);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--color-acento);
+  /* Al pasar el mouse se nota que es agarrable. */
+  opacity: 1;
+  filter: brightness(1.15);
+}
+
+/* El cuadradito donde se cruzan las dos barras no aporta nada. */
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/*
+ * Los bloques de la lista de precios.
+ *
+ * Tres niveles que se leen de un vistazo, sin tener que leer:
+ *
+ *   sección      barra gris marcada, título grande
+ *   subsección   renglón casi plano, título chico
+ *   artículos    blanco y gris clarito, renglón por medio
+ *
+ * **Sin color por categoría.** Antes cada sección teñía sus filas de un tono
+ * distinto, y leído de corrido la lista cambiaba de color cada veinte
+ * renglones. Eso peleaba con el único color que acá quiere decir algo: el de
+ * la celda del producto, que viene de la planilla. Dos colores en la misma
+ * fila no se leen como dos cosas, se leen como un color sucio.
+ *
+ * Lo que queda es el rayado par/impar, y bien suave: está para no perder el
+ * renglón al cruzar hasta la columna del precio, no para separar nada.
+ */
+.seccion-de-lista {
+  background: var(--color-superficie-2);
+  box-shadow: inset 5px 0 0 var(--color-borde-fuerte);
+}
+
+/*
+ * La subsección NO es una sección chica.
+ *
+ * Antes las dos eran una barra de lado a lado y solo cambiaba el tamaño de
+ * la letra: había que leer para saber cuál era cuál. Ahora la sección es un
+ * bloque que corta la lista y la subsección es un renglón casi plano, con
+ * una rayita al costado del título. La diferencia se ve de lejos y sin
+ * leer, que es para lo que están.
+ */
+.subseccion-de-lista {
+  background: var(--color-superficie);
+}
+
+.fila-de-lista {
+  background: var(--color-superficie);
+}
+
+/* Renglón por medio, apenas más oscuro. */
+.fila-de-lista-alterna {
+  background: var(--color-superficie-2);
+}
+
+/*
+ * El renglón en blanco que la planilla deja entre dos grupos.
+ *
+ * Aire y nada más: ni línea ni título. Es como separa la lista de papel los
+ * discos Patrol amarillos de los azules, y alcanza. Una línea ahí dibuja
+ * una división más fuerte que la que existe y compite con el borde de las
+ * filas, que ya se ven de a una.
+ *
+ * **Sin el tono de la sección y más oscuro que las filas**, que es lo que
+ * antes lo hacía invisible: con el mismo tinte que las filas de arriba y
+ * abajo, y a un brillo parecido, el hueco se leía como una fila vacía más.
+ * Ver `--color-hueco`.
+ */
+.separador-de-grupo {
+  background: var(--color-hueco);
+}

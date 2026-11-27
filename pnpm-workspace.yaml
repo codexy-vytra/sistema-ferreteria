@@ -1,0 +1,14 @@
+# Paquetes a los que se les permite correr scripts de instalacion.
+#
+# pnpm 11 bloquea por defecto los scripts de postinstall (es la defensa contra
+# paquetes maliciosos) y exige declarar las excepciones. Estos cuatro los
+# necesitan de verdad: bajan o ubican binarios nativos, y sin eso no funcionan.
+#
+# `pnpm approve-builds` deja este archivo con los valores en
+# "set this to true or false". Si quedan asi, `pnpm install --frozen-lockfile`
+# falla: es lo que rompio CI la primera vez.
+allowBuilds:
+  '@prisma/engines': true # motores de Prisma (schema engine)
+  prisma: true # CLI de Prisma
+  esbuild: true # binario de esbuild, lo usa Vitest
+  unrs-resolver: true # resolutor nativo de modulos, lo usa ESLint

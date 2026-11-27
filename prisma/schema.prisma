@@ -1,0 +1,1015 @@
+// Sistema de gestión para ferretería
+//
+// Tres reglas innegociables en este esquema:
+//
+//  1. Decimal para dinero, NUNCA Float. Decimal(14,2) para precios de venta,
+//     Decimal(14,4) para costos (la bulonería a $0,0375 la unidad es real) y
+//     Decimal(14,3) para cantidades (metros de cable, kilos de clavos).
+//
+//  2. ItemVenta guarda un snapshot congelado. Si mañana cambia el precio de un
+//     producto, la venta de ayer no cambia. La relación con Producto es blanda
+//     y existe solo para reportes.
+//
+//  3. Producto.rev lo asigna un trigger de Postgres, no la aplicación. Es la base
+//     de los deltas que mantienen sincronizadas las 3 PCs del mostrador.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// =============================== Enums =====================================
+
+enum Rol {
+  ADMIN // todo, incluye costos, usuarios y configuración
+  ENCARGADO // precios, stock e importaciones; no administra usuarios
+  VENDEDOR // vende y consulta precios; NO ve costos
+}
+
+enum MedioPago {
+  EFECTIVO
+  TRANSFERENCIA
+  TARJETA_DEBITO
+  TARJETA_CREDITO
+  MERCADO_PAGO
+  CUENTA_CORRIENTE
+}
+
+enum EstadoVenta {
+  CONFIRMADA
+  ANULADA
+}
+
+enum OrigenVenta {
+  ONLINE
+  OFFLINE_SINCRONIZADA
+}
+
+enum EstadoFaltante {
+  PENDIENTE // anotado, todavía no se le pidió al proveedor
+  PEDIDO // ya se le pasó el pedido
+  RECIBIDO // llegó
+  CANCELADO // no se pide más
+}
+
+enum TipoMovimientoStock {
+  VENTA
+  ANULACION_VENTA
+  COMPRA
+  AJUSTE
+  CARGA_INICIAL
+  MERMA
+  /// Lo que el cliente devolvió porque no le sirvió: vuelve al estante.
+  DEVOLUCION
+}
+
+/// Por qué se devuelve un artículo. Decide si vuelve al stock.
+enum MotivoDevolucion {
+  /// Vino roto o no funciona. No vuelve al estante: queda en Cambios y devoluciones.
+  FALLADO
+  /// Funciona pero no le sirvió: otra medida, no lo necesitaba. Vuelve al stock.
+  NO_LE_SIRVIO
+}
+
+enum OrigenPrecio {
+  CALCULADO // lo fija el motor de reglas
+  MANUAL // lo fijó una persona; el recálculo masivo no lo pisa
+}
+
+enum AlcanceRegla {
+  GLOBAL
+  CATEGORIA
+  PROVEEDOR
+  PRODUCTO
+}
+
+enum ModoRedondeo {
+  SIN_REDONDEO
+  MAS_CERCANO // half-up al paso configurado
+  ARRIBA
+  ABAJO
+  TERMINACION_9 // precios psicológicos: 1.237 -> 1.299
+}
+
+enum EstadoImportacion {
+  BORRADOR
+  PREVISUALIZADA
+  APLICADA
+  REVERTIDA
+  ERROR
+}
+
+enum AccionFilaImport {
+  CREAR
+  ACTUALIZAR
+  SIN_CAMBIO
+  ERROR
+}
+
+enum CondicionIva {
+  CONSUMIDOR_FINAL
+  RESPONSABLE_INSCRIPTO
+  MONOTRIBUTISTA
+  EXENTO
+}
+
+enum TipoMovimientoCuenta {
+  VENTA_A_CUENTA
+  PAGO_RECIBIDO
+  AJUSTE
+  NOTA_CREDITO
+}
+
+// ========================= Usuarios y acceso ===============================
+
+model Usuario {
+  id             String    @id @default(cuid())
+  usuario        String    @unique // en minúsculas, sin espacios
+  nombre         String
+  passwordHash   String
+  /// PIN corto para cambiar de vendedor en el mostrador sin tipear la contraseña entera.
+  pinHash        String?
+  rol            Rol       @default(VENDEDOR)
+  activo         Boolean   @default(true)
+  ultimoAccesoEn DateTime?
+  creadoEn       DateTime  @default(now())
+  actualizadoEn  DateTime  @updatedAt
+
+  sesiones          Sesion[]
+  ventas            Venta[]
+  ventasAnuladas    Venta[]                     @relation("VentaAnuladaPor")
+  movimientos       MovimientoStock[]
+  importaciones     Importacion[]
+  cambiosDePrecio   HistorialPrecio[]
+  reglasCreadas     ReglaPrecio[]
+  movimientosCuenta MovimientoCuentaCorriente[]
+  faltantesAnotados Faltante[]                  @relation("FaltanteAnotadoPor")
+  auditorias        Auditoria[]
+
+  @@index([activo])
+}
+
+/// Refresh tokens rotativos. El access token va en cookie httpOnly y es stateless (jose).
+/// Se guarda el SHA-256 del refresh token, nunca el token en claro.
+model Sesion {
+  id         String    @id @default(cuid())
+  usuarioId  String
+  usuario    Usuario   @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique
+  expiraEn   DateTime
+  revocadaEn DateTime?
+  userAgent  String?
+  ip         String?
+  creadaEn   DateTime  @default(now())
+
+  @@index([usuarioId, expiraEn])
+}
+
+// ================================ Catálogo =================================
+
+model Categoria {
+  id     String  @id @default(cuid())
+  nombre String  @unique
+  slug   String  @unique
+  orden  Int     @default(0)
+  activa Boolean @default(true)
+
+  productos Producto[]
+  reglas    ReglaPrecio[]
+
+  @@index([activa, orden])
+}
+
+model Proveedor {
+  id       String   @id @default(cuid())
+  nombre   String   @unique
+  cuit     String?
+  contacto String?
+  telefono String?
+  email    String?
+  notas    String?
+  activo   Boolean  @default(true)
+  creadoEn DateTime @default(now())
+
+  /// A cuántos pesos se le paga el dólar a este proveedor.
+  ///
+  /// Hay proveedores que facturan en dólares y cada uno tiene su cotización
+  /// --no todos usan el oficial del mismo día--. La planilla las anota en su
+  /// cabecera, arriba de todo. `null` es que factura en pesos.
+  cotizacion   Decimal?  @db.Decimal(14, 4)
+  /// Cuándo se actualizó esa cotización, para saber si está vieja.
+  cotizacionEn DateTime?
+
+  /// Lo que este proveedor descuenta de su precio de lista, en por ciento.
+  ///
+  /// `null` es que factura su precio sin descuento, que es lo más común.
+  /// Valle publica precios en su plataforma y cobra la mitad: 50.
+  descuentoPct Decimal? @db.Decimal(6, 3)
+
+  /// El IVA que agrega la factura de este proveedor, en por ciento.
+  ///
+  /// `null` es que el costo que se carga ya viene con el IVA adentro: varios
+  /// pasan el precio final y no hay nada que sumarle. Junto con el descuento
+  /// forma la fórmula del proveedor, que convierte el precio de factura en
+  /// el costo que después multiplica el margen del artículo.
+  ivaPct Decimal? @db.Decimal(6, 3)
+
+  productos     ProductoProveedor[]
+  reglas        ReglaPrecio[]
+  importaciones Importacion[]
+  mapeo         MapeoImportProveedor?
+  faltantes     Faltante[]
+
+  @@index([activo])
+}
+
+model Producto {
+  id String @id @default(cuid())
+
+  /// Código interno de la ferretería. Es la clave que usa el mostrador.
+  codigoInterno String  @unique
+  /// EAN/UPC, si el artículo viene con código de barras de fábrica.
+  codigoBarras  String? @unique
+
+  nombre      String
+  descripcion String?
+
+  /// Marca del artículo.
+  ///
+  /// La planilla original no la tiene como columna: está mezclada en la de
+  /// rubro/proveedor. Se deja vacía y se completa editando, o cuando se separe
+  /// esa columna. Mientras tanto la pantalla muestra el proveedor en su lugar.
+  marca String?
+
+  /// Subcategoría: el renglón de sección bajo el que está el artículo en la
+  /// lista ("CINTAS AISLANTES", "DISCOS DIAMANTADOS", "TORNILLOS HIERRO").
+  ///
+  /// La planilla no la tiene como columna: la marca con filas de encabezado,
+  /// sin precio, y todo lo que viene abajo pertenece a esa sección hasta el
+  /// encabezado siguiente. Es como está organizada la lista en papel y es como
+  /// la busca quien atiende.
+  subcategoria String?
+
+  /// Segundo nivel de la lista, adentro de la subcategoría.
+  ///
+  /// La planilla organiza en dos niveles: "TORNILLOS HIERRO CAB. RED." es la
+  /// sección, y adentro hay renglones "#1/8", "#5/32", "#3/16" que agrupan por
+  /// calibre. Lo mismo con los tarugos: comunes, con tope, para hueco, para
+  /// durlock. Los artículos de abajo pertenecen a esa subdivisión hasta la
+  /// siguiente.
+  ///
+  /// Se distingue de la subcategoría por una regla del propio formato: un
+  /// renglón de sección con palabras de verdad abre una subcategoría; uno que
+  /// es casi todo números y símbolos abre una subdivisión.
+  subdivision String?
+
+  /// Códigos que la planilla dejó pegados adentro del nombre: códigos de
+  /// proveedor o de fábrica que alguien fue anotando al lado ("TEE 1 PPN
+  /// 024197"). Se separan para que el nombre se lea limpio y los códigos
+  /// queden a mano al pedirle el artículo al proveedor.
+  /// Con `@default([])` declarado: sin esto Prisma no sabe que la columna
+  /// tiene un default en la base, lo detecta como sobrante y lo borra en la
+  /// migración siguiente. Pasó una vez y dejó de poder crearse un producto
+  /// sin pasarle el campo.
+  codigosExternos String[] @default([])
+
+  /// Medida: "1/2", "45 x 0,65", "4LT", "N#14".
+  ///
+  /// Tampoco existe en la planilla: viene adentro del nombre, y se extrae con
+  /// `extraerMedida`. Es editable, así que una corrección a mano no se pierde
+  /// cuando se vuelve a importar.
+  medida String?
+
+  /// Precalculado por el dominio: minúsculas, sin acentos, sin puntuación sobrante.
+  /// La MISMA función normaliza la consulta, así indexado y búsqueda coinciden siempre.
+  /// Alimenta el índice GIN trigram del fallback de servidor.
+  textoBusqueda String
+
+  categoriaId String?
+  categoria   Categoria? @relation(fields: [categoriaId], references: [id], onDelete: SetNull)
+
+  unidadMedida String @default("UN") // UN, MT, KG, LT, M2, CJA
+
+  // -- Dinero --
+  costo              Decimal   @default(0) @db.Decimal(14, 4)
+  costoActualizadoEn DateTime?
+  costoMoneda        String    @default("ARS")
+
+  /// El costo tal como lo factura el proveedor, antes del descuento y el IVA.
+  ///
+  /// Es el número que se tipea; `costo` es el que sale de aplicarle la
+  /// fórmula del proveedor y es el que multiplica el margen. Se guardan los
+  /// dos porque la fórmula puede cambiar --un proveedor mejora el descuento--
+  /// y entonces hay que recalcular los costos desde la factura, no al revés.
+  ///
+  /// `null` en los artículos que todavía no pasaron por la fórmula: ahí el
+  /// costo se cargó a mano, con la cuenta ya hecha.
+  costoFactura Decimal? @db.Decimal(14, 4)
+
+  /// Cuánto se le carga al costo, en por ciento.
+  ///
+  /// Es el número que la planilla tiene al lado del precio: 60, 100, 150.
+  /// No es el mismo para todos --cada rubro se carga distinto-- y de él sale
+  /// el precio: `precioEfectivo = costo * (1 + margenPct/100)`.
+  ///
+  /// Se guarda en vez de deducirlo del costo y el precio porque deducirlo
+  /// arrastra el redondeo: un margen de 300 vuelve como 299,9938.
+  margenPct Decimal? @db.Decimal(9, 4)
+
+  /// Arriba de este artículo la planilla deja un renglón en blanco.
+  ///
+  /// Es como la lista de papel separa los discos de una medida de los de la
+  /// otra: sin título, solo aire. Hasta ahora ese dato se usaba para
+  /// nombrar el grupo y después se tiraba, así que las divisiones que no se
+  /// podían nombrar se perdían y la lista quedaba de corrido.
+  abreGrupo Boolean @default(false)
+
+  /// En qué moneda está el costo: "ARS" o "USD".
+  ///
+  /// Va en el producto y no en el proveedor porque conviven: dentro de
+  /// FERRANOVA hay 63 artículos facturados en dólares y 6 en pesos. El costo
+  /// se guarda tal cual lo factura el proveedor y se pasa a pesos con la
+  /// cotización de él, así que al moverse el dólar no hay que reescribir
+  /// ningún costo.
+  moneda String @default("ARS")
+
+  /// El color con el que se pinta la fila, como "#rrggbb".
+  ///
+  /// Es el que la planilla le puso al renglón: son 108 tonos distintos, así
+  /// que va el hexadecimal y no un nombre de paleta. Vacío es sin pintar.
+  ///
+  /// Se pinta la fila entera y no un puntito al lado del nombre: el puntito
+  /// no se ve, y la lista la usan personas mayores.
+  ///
+  /// Lo trae `importar:planilla --traer` del Excel, y después se puede
+  /// cambiar a mano desde el lápiz o desde la lista que baja a Excel.
+  color String?
+
+  /// El color de la letra sobre ese fondo, como "#rrggbb".
+  ///
+  /// Solo cuando la planilla lo dice: sobre los fondos oscuros escribe en
+  /// blanco, y esa decisión le gana a cualquier cuenta de contraste. Vacío
+  /// deja que la pantalla elija la que mejor se lea.
+  colorLetra String?
+
+  precioLista    Decimal @default(0) @db.Decimal(14, 2)
+  precioEfectivo Decimal @default(0) @db.Decimal(14, 2)
+
+  /// Dónde va el artículo en la lista.
+  ///
+  /// Arranca siendo el orden de la planilla, pero es un dato propio y no el
+  /// código: el código es la identidad --lo usa la búsqueda, el carrito y
+  /// cada venta vieja-- y no se puede tocar. Separándolos, una categoría se
+  /// puede mover de lugar sin renumerar el catálogo.
+  ///
+  /// Se reparte de a mil para que mover un bloque entre dos vecinos sea
+  /// escribir solo ese bloque y no la lista entera.
+  orden Int @default(0)
+
+  /// Cuántas unidades cubre el precio de arriba. `null` es por unidad.
+  ///
+  /// La tornillería no se vende de a una: el precio del mostrador es por 10.
+  /// Sin este dato, "$ 287,51" al lado de un tornillo parece el precio de un
+  /// tornillo y es el de diez.
+  unidadesPorPrecio Int?
+
+  /// SIN USO: el segundo precio pasó a `PrecioPorCantidad`, que admite más
+  /// de uno y por peso. La migración 20261019120000_otros_precios copió estos
+  /// valores allá; se borran en una migración posterior (expand/contract).
+  precioBultoLista    Decimal? @db.Decimal(14, 2)
+  precioBultoEfectivo Decimal? @db.Decimal(14, 2)
+  unidadesPorBulto    Int?
+
+  /// Cuándo cambió el precio por última vez, venga de donde venga el cambio.
+  ///
+  /// Se guarda materializado y no se deduce de `HistorialPrecio` porque se
+  /// muestra en cada fila de la lista: sacarlo de la tabla de historial sería
+  /// una agregación sobre 7.500 productos cada vez que alguien abre la
+  /// pantalla.
+  precioActualizadoEn DateTime?
+
+  origenPrecio        OrigenPrecio @default(CALCULADO)
+  reglaPrecioId       String?
+  reglaPrecio         ReglaPrecio? @relation(fields: [reglaPrecioId], references: [id], onDelete: SetNull)
+  reglaPrecioVersion  Int?
+  preciosCalculadosEn DateTime?
+
+  // -- Stock --
+  stock         Decimal @default(0) @db.Decimal(14, 3)
+  stockMinimo   Decimal @default(0) @db.Decimal(14, 3)
+  controlaStock Boolean @default(true)
+
+  /// Contador de ventas. Desempata el ranking de búsqueda: a igual score,
+  /// primero lo que más se vende. En el mostrador eso acierta muchísimo.
+  popularidad Int @default(0)
+
+  activo      Boolean   @default(true)
+  /// Borrado lógico, para que los deltas puedan transmitir bajas a las otras PCs.
+  eliminadoEn DateTime?
+
+  /// Versión monótona asignada por el trigger trg_producto_rev.
+  /// Base de los deltas del catálogo y del bloqueo optimista en la edición.
+  /// Nunca se escribe desde la aplicación.
+  rev BigInt @default(0)
+
+  creadoEn      DateTime @default(now())
+  actualizadoEn DateTime @updatedAt
+
+  /// El mismo artículo a otras cantidades: por 100, por caja, por kilo.
+  otrosPrecios PrecioPorCantidad[] @relation("OtrosPrecios")
+
+  /// De dónde sale el costo cuando no se carga a mano: la medida cerrada.
+  ///
+  /// Son las celdas en rojo de la planilla (=E1302/20). El taco por unidad
+  /// sale de la bolsa de 500; el metro de cable, del rollo de 100. Se toca la
+  /// medida cerrada y este se recalcula solo.
+  costoDesdeId   String?
+  costoDesde     Producto?  @relation("CostoDerivado", fields: [costoDesdeId], references: [id], onDelete: SetNull)
+  /// Los que sacan su costo de este.
+  derivanSuCosto Producto[] @relation("CostoDerivado")
+
+  /// O de una de sus propias cantidades: el tornillo por 10 sale de su caja.
+  costoDesdePrecioId String?
+  costoDesdePrecio   PrecioPorCantidad? @relation("CostoDesdeLaCaja", fields: [costoDesdePrecioId], references: [id], onDelete: SetNull)
+
+  /// Por cuánto se divide el costo de la medida cerrada: 20, 500, 100.
+  costoDivisor Decimal? @db.Decimal(14, 4)
+
+  proveedores ProductoProveedor[]
+  movimientos MovimientoStock[]
+  itemsVenta  ItemVenta[]
+  historial   HistorialPrecio[]
+  filasImport FilaImportacion[]
+  faltantes   Faltante[]
+  reglas      ReglaPrecio[]       @relation("ReglaProducto")
+
+  @@index([rev]) // deltas del catálogo
+  @@index([categoriaId, activo])
+  @@index([activo, eliminadoEn])
+  @@index([costoActualizadoEn]) // reporte de costos desactualizados
+  @@index([nombre])
+  // Índices del fallback de búsqueda en servidor. Van declarados acá y no como
+  // SQL suelto en una migración para que Prisma los conozca: si no, los detecta
+  // como sobrantes e intenta borrarlos en cada migración siguiente.
+  @@index([textoBusqueda(ops: raw("gin_trgm_ops"))], map: "idx_producto_texto_trgm", type: Gin)
+  @@index([codigoInterno(ops: raw("text_pattern_ops"))], map: "idx_producto_codigo_pattern")
+  @@index([marca], map: "idx_producto_marca")
+  @@index([orden], map: "idx_producto_orden")
+  @@index([subcategoria], map: "idx_producto_subcategoria")
+  @@index([subcategoria, subdivision], map: "idx_producto_subdivision")
+  @@index([costoDesdeId])
+  @@index([costoDesdePrecioId])
+}
+
+/// El mismo artículo a otra cantidad: la caja de 200, la bolsa de 100, el kilo.
+///
+/// La planilla escribe cada cantidad como un renglón aparte y la lista salía
+/// con el mismo artículo tres veces, con precios que se llevan diez o veinte
+/// veces. Es un solo artículo: el precio de siempre va en el producto, a la
+/// vista, y estos se consultan al pasar el mouse.
+///
+/// Un cambio acá le sube el `rev` al producto (trigger
+/// trg_precio_por_cantidad_rev): para las otras PCs es un cambio del producto.
+model PrecioPorCantidad {
+  id         String   @id @default(cuid())
+  productoId String
+  producto   Producto @relation("OtrosPrecios", fields: [productoId], references: [id], onDelete: Cascade)
+
+  /// Los artículos que sacan su costo de esta cantidad: el tornillo por 10
+  /// de su caja de 200.
+  derivanSuCosto Producto[] @relation("CostoDesdeLaCaja")
+
+  /// Cuánto cubre el precio: 100 unidades, 1 kilo, medio kilo.
+  cantidad Decimal @db.Decimal(14, 3)
+  /// "UN" si se cuenta, "KG" si se pesa. Lo controla un CHECK.
+  unidad   String  @default("UN")
+
+  /// Cómo se llama en el mostrador, si tiene nombre: "caja". Vacío es "por 100".
+  presentacion String?
+  /// Un dato al pasar, como "≈ 1.800 u" en el kilo de arandelas.
+  nota         String?
+
+  /// El costo de esta cantidad. `null` cuando la planilla no lo trae.
+  costo          Decimal? @db.Decimal(14, 4)
+  precioLista    Decimal  @db.Decimal(14, 2)
+  precioEfectivo Decimal  @db.Decimal(14, 2)
+
+  orden Int @default(0)
+
+  @@unique([productoId, unidad, cantidad])
+}
+
+/// Tabla puente producto <-> proveedor.
+/// Hoy se usa con una fila por producto (esPrincipal = true).
+/// Mañana soporta N proveedores por producto SIN tocar el esquema ni migrar datos.
+model ProductoProveedor {
+  id          String    @id @default(cuid())
+  productoId  String
+  producto    Producto  @relation(fields: [productoId], references: [id], onDelete: Cascade)
+  proveedorId String
+  proveedor   Proveedor @relation(fields: [proveedorId], references: [id], onDelete: Restrict)
+
+  /// Código con el que ESTE proveedor identifica al artículo (el que viene en su lista).
+  ///
+  /// Es nullable porque hoy no existe: la planilla de la ferretería registra el
+  /// proveedor de cada artículo pero no su código. Cuando llegue una lista de
+  /// proveedor con códigos, se completa y pasa a ser la clave de matcheo de las
+  /// importaciones. En Postgres el UNIQUE admite varios NULL, así que esto no
+  /// impide tener muchos productos sin código para el mismo proveedor.
+  codigoProveedor String?
+  /// Nombre tal como figura en la lista del proveedor. Ayuda a rematchear importaciones.
+  nombreProveedor String?
+
+  costo              Decimal   @default(0) @db.Decimal(14, 4)
+  costoMoneda        String    @default("ARS")
+  costoActualizadoEn DateTime?
+
+  /// El proveedor cuyo costo alimenta Producto.costo.
+  esPrincipal Boolean @default(true)
+  activo      Boolean @default(true)
+
+  creadoEn      DateTime @default(now())
+  actualizadoEn DateTime @updatedAt
+
+  @@unique([proveedorId, codigoProveedor]) // un código de proveedor apunta a un solo producto
+  @@unique([productoId, proveedorId]) // un proveedor aparece una vez por producto
+  @@index([productoId, esPrincipal])
+}
+
+// ========================== Motor de precios ===============================
+
+/// Reglas INMUTABLES por versión: editar una regla crea la versión siguiente y
+/// desactiva la anterior. Como cada producto guarda qué regla y versión se le
+/// aplicó, siempre se puede responder por qué un producto tiene el precio que tiene.
+model ReglaPrecio {
+  id String @id @default(cuid())
+
+  /// Identidad estable a través de versiones: todas las versiones comparten claveRegla.
+  claveRegla String
+  version    Int    @default(1)
+
+  nombre      String
+  alcance     AlcanceRegla
+  categoriaId String?
+  categoria   Categoria?   @relation(fields: [categoriaId], references: [id], onDelete: Cascade)
+  proveedorId String?
+  proveedor   Proveedor?   @relation(fields: [proveedorId], references: [id], onDelete: Cascade)
+  productoId  String?
+  producto    Producto?    @relation("ReglaProducto", fields: [productoId], references: [id], onDelete: Cascade)
+
+  /// Gana la más alta. Por defecto PRODUCTO 300 > PROVEEDOR 200 > CATEGORIA 100 > GLOBAL 0.
+  prioridad Int @default(0)
+
+  // -- Parámetros de la fórmula. Porcentajes en fracción: 0.45 = 45%. --
+  //
+  // 8 decimales y no 4: el descuento que reproduce la planilla de la ferretería
+  // es 1 - 1/1,12 = 0,107142857..., y truncarlo a 0,1071 desviaba $4,43 en un
+  // artículo de $92.000. Sobre un catálogo entero esa diferencia se nota.
+  markupPct            Decimal @default(0) @db.Decimal(12, 8) // costo -> precio de lista
+  ivaPct               Decimal @default(0) @db.Decimal(12, 8) // 0 si los costos ya vienen con IVA
+  descuentoEfectivoPct Decimal @default(0) @db.Decimal(12, 8) // lista -> efectivo
+  recargoFijo          Decimal @default(0) @db.Decimal(14, 2)
+
+  modoRedondeo         ModoRedondeo @default(MAS_CERCANO)
+  pasoRedondeoLista    Decimal      @default(1) @db.Decimal(14, 2)
+  pasoRedondeoEfectivo Decimal      @default(1) @db.Decimal(14, 2)
+
+  /// Escotilla de escape para una fórmula que no entre en los parámetros de arriba.
+  /// La evalúa un intérprete propio y acotado (sin eval): solo + - * / ( ) y
+  /// variables conocidas. Null en el 99% de los casos.
+  expresion String?
+
+  activa       Boolean   @default(true)
+  vigenteDesde DateTime  @default(now())
+  vigenteHasta DateTime?
+  creadaEn     DateTime  @default(now())
+  creadaPorId  String?
+  creadaPor    Usuario?  @relation(fields: [creadaPorId], references: [id], onDelete: SetNull)
+
+  productos Producto[]
+
+  @@unique([claveRegla, version])
+  @@index([activa, alcance, prioridad])
+}
+
+/// Auditoría de todo cambio de costo o de precio, venga de donde venga.
+/// Es también la fuente para revertir una importación.
+model HistorialPrecio {
+  id         String   @id @default(cuid())
+  productoId String
+  producto   Producto @relation(fields: [productoId], references: [id], onDelete: Cascade)
+
+  costoAnterior          Decimal? @db.Decimal(14, 4)
+  costoNuevo             Decimal? @db.Decimal(14, 4)
+  precioListaAnterior    Decimal? @db.Decimal(14, 2)
+  precioListaNuevo       Decimal? @db.Decimal(14, 2)
+  precioEfectivoAnterior Decimal? @db.Decimal(14, 2)
+  precioEfectivoNuevo    Decimal? @db.Decimal(14, 2)
+
+  motivo        String // IMPORTACION | EDICION_MANUAL | RECALCULO_MASIVO | CAMBIO_DE_REGLA | AUMENTO_DE_PROVEEDOR
+  importacionId String?
+  importacion   Importacion? @relation(fields: [importacionId], references: [id], onDelete: SetNull)
+  usuarioId     String?
+  usuario       Usuario?     @relation(fields: [usuarioId], references: [id], onDelete: SetNull)
+  creadoEn      DateTime     @default(now())
+
+  @@index([productoId, creadoEn])
+  @@index([importacionId])
+}
+
+// ============================== Faltantes ==================================
+
+/// Lo que hay que pedirle a cada proveedor.
+///
+/// Reemplaza la hoja "FALTANTES" de la planilla, que es donde la ferretería
+/// viene anotando a mano lo que se acaba: una línea por artículo, con la
+/// cantidad y a quién comprárselo.
+model Faltante {
+  /// El id lo pone la BASE y no el cliente de Prisma, a diferencia del resto
+  /// de las tablas. Hace falta porque los faltantes se insertan con un
+  /// `INSERT ... ON CONFLICT` escrito a mano —es la única forma de que anotar
+  /// dos veces el mismo artículo sume la cantidad en una sola sentencia— y
+  /// ahí no hay cliente que complete nada.
+  id String @id @default(dbgenerated("gen_random_uuid()::text"))
+
+  /// A quién se le pide. Nulo mientras no se sepa: anotar que falta algo no
+  /// puede quedar bloqueado por no acordarse del proveedor.
+  proveedorId String?
+  proveedor   Proveedor? @relation(fields: [proveedorId], references: [id], onDelete: SetNull)
+
+  /// Referencia blanda al catálogo. Nula cuando lo que falta todavía no es un
+  /// producto cargado, que es la mitad de los casos reales.
+  productoId String?
+  producto   Producto? @relation(fields: [productoId], references: [id], onDelete: SetNull)
+
+  /// SNAPSHOT: lo que se anotó, con las palabras de quien lo anotó. Si mañana
+  /// el producto cambia de nombre o se borra, la anotación sigue diciendo qué
+  /// había que comprar.
+  descripcion   String
+  codigoInterno String?
+
+  cantidad Decimal        @db.Decimal(14, 3)
+  estado   EstadoFaltante @default(PENDIENTE)
+  notas    String?
+
+  anotadoPorId String?
+  anotadoPor   Usuario? @relation("FaltanteAnotadoPor", fields: [anotadoPorId], references: [id], onDelete: SetNull)
+
+  creadoEn      DateTime  @default(now())
+  actualizadoEn DateTime  @updatedAt
+  pedidoEn      DateTime?
+  recibidoEn    DateTime?
+
+  @@index([proveedorId, estado, creadoEn])
+  @@index([estado, creadoEn])
+  @@index([productoId])
+}
+
+// ================================ Stock ====================================
+
+/// Libro mayor de stock: esta tabla es la verdad auditable.
+/// Producto.stock es el saldo materializado, que existe solo para leerlo rápido.
+model MovimientoStock {
+  id         String   @id @default(cuid())
+  productoId String
+  producto   Producto @relation(fields: [productoId], references: [id], onDelete: Restrict)
+
+  tipo TipoMovimientoStock
+
+  /// Con signo: negativo en ventas, positivo en compras.
+  cantidad Decimal @db.Decimal(14, 3)
+
+  /// Saldo después de aplicar el movimiento. Permite auditar sin re-sumar todo.
+  saldoResultante Decimal @db.Decimal(14, 3)
+
+  ventaId String?
+  venta   Venta?  @relation(fields: [ventaId], references: [id], onDelete: SetNull)
+  motivo  String?
+
+  usuarioId String?
+  usuario   Usuario? @relation(fields: [usuarioId], references: [id], onDelete: SetNull)
+  creadoEn  DateTime @default(now())
+
+  @@index([productoId, creadoEn])
+  @@index([ventaId])
+  @@index([tipo, creadoEn])
+}
+
+// =============================== Ventas ====================================
+
+model Venta {
+  id String @id @default(cuid())
+
+  /// Número correlativo visible para el operador.
+  numero Int @unique @default(autoincrement())
+
+  /// CLAVE DE IDEMPOTENCIA. La genera el cliente al ABRIR el carrito, no al enviarlo.
+  /// El @unique hace que duplicar una venta sea imposible a nivel base: dos requests
+  /// simultáneos con el mismo id -> uno inserta y el otro recibe P2002.
+  clientRequestId String @unique
+
+  usuarioId String
+  usuario   Usuario @relation(fields: [usuarioId], references: [id], onDelete: Restrict)
+
+  /// Null = consumidor final.
+  clienteId String?
+  cliente   Cliente? @relation(fields: [clienteId], references: [id], onDelete: SetNull)
+
+  estado EstadoVenta @default(CONFIRMADA)
+  origen OrigenVenta @default(ONLINE)
+
+  subtotal       Decimal @db.Decimal(14, 2)
+  descuentoTotal Decimal @default(0) @db.Decimal(14, 2)
+
+  /// Lo que se le cobró al cliente. Es la plata que entra a la caja.
+  total Decimal @db.Decimal(14, 2)
+
+  /// Lo que se le sumó al total al cobrar, por redondeo.
+  ///
+  /// El precio calculado casi nunca es el que entra: "17.190" se cobra
+  /// 18.000 porque no hay cambio. En su propia columna y no mezclado en el
+  /// total, para que se pueda ver cuánto se redondeó y para que un total
+  /// distinto a la suma de sus ítems no parezca un error de cálculo.
+  ///
+  /// Va para los dos lados: 17.190 se cobra 18.000 porque no hay cambio, y
+  /// 92.036,10 se cobra 92.000 porque esos seis pesos no los quiere nadie.
+  redondeo Decimal @default(0) @db.Decimal(14, 2)
+
+  /// Costo total congelado: permite calcular el margen histórico sin depender del costo actual.
+  costoTotal Decimal @default(0) @db.Decimal(14, 2)
+
+  /// Hora del servidor. Es la canónica.
+  fecha DateTime @default(now())
+
+  /// Hora del reloj del cliente al cerrar la venta. Puede diferir; se guarda para
+  /// auditar las ventas que se cargaron offline.
+  fechaCliente   DateTime?
+  sincronizadaEn DateTime?
+
+  anuladaEn       DateTime?
+  anuladaPorId    String?
+  anuladaPor      Usuario?  @relation("VentaAnuladaPor", fields: [anuladaPorId], references: [id], onDelete: SetNull)
+  motivoAnulacion String?
+
+  notas String?
+
+  // -- Campos fiscales -------------------------------------------------------
+  // Presentes desde el día 1 aunque la facturación electrónica esté fuera de
+  // alcance: agregarlos después, con ventas ya cargadas, es una migración fea.
+  tipoComprobante   String? // "A" | "B" | "C" | "X" (remito interno)
+  puntoVenta        Int?
+  numeroComprobante Int?
+  cae               String?
+  caeVencimiento    DateTime?
+
+  items             ItemVenta[]
+  pagos             PagoVenta[]
+  movimientos       MovimientoStock[]
+  movimientosCuenta MovimientoCuentaCorriente[]
+
+  @@index([fecha])
+  @@index([usuarioId, fecha])
+  @@index([estado, fecha])
+  @@index([clienteId, fecha])
+}
+
+/// SNAPSHOT: todos los datos quedan congelados al momento de la venta.
+/// Si mañana cambia el precio o el nombre del producto, esta fila no cambia.
+model ItemVenta {
+  id      String @id @default(cuid())
+  ventaId String
+  venta   Venta  @relation(fields: [ventaId], references: [id], onDelete: Cascade)
+
+  /// Referencia blanda, SOLO para reportes. Nunca se lee para reconstruir el importe.
+  productoId String?
+  producto   Producto? @relation(fields: [productoId], references: [id], onDelete: SetNull)
+
+  // -- Campos congelados --
+  codigoInterno   String
+  nombre          String
+  categoriaNombre String?
+  unidadMedida    String  @default("UN")
+
+  /// Negativa en una devolución: el artículo entra en vez de salir.
+  cantidad        Decimal @db.Decimal(14, 3)
+  precioUnitario  Decimal @db.Decimal(14, 2) // el efectivamente cobrado
+  precioListaSnap Decimal @db.Decimal(14, 2) // referencia: cuál era el de lista
+  costoUnitario   Decimal @db.Decimal(14, 4) // para el margen histórico
+  descuentoPct    Decimal @default(0) @db.Decimal(9, 4)
+  subtotal        Decimal @db.Decimal(14, 2)
+
+  /// Si el renglón es una devolución, por qué. Un CHECK obliga a que esté
+  /// exactamente cuando la cantidad es negativa.
+  motivoDevolucion  MotivoDevolucion?
+  /// Qué pasó, como lo contó quien lo cargó: "no enciende", "era de 1/2".
+  detalleDevolucion String?
+
+  orden Int @default(0)
+
+  @@index([ventaId, orden])
+  @@index([productoId])
+  @@index([motivoDevolucion])
+}
+
+/// Un pago por venta en v1. La tabla separada permite pago mixto más adelante
+/// sin ninguna migración.
+model PagoVenta {
+  id      String @id @default(cuid())
+  ventaId String
+  venta   Venta  @relation(fields: [ventaId], references: [id], onDelete: Cascade)
+
+  medio MedioPago
+  monto Decimal   @db.Decimal(14, 2)
+
+  /// Solo para EFECTIVO: con cuánto pagó el cliente y cuánto es el vuelto.
+  recibido Decimal? @db.Decimal(14, 2)
+  vuelto   Decimal? @db.Decimal(14, 2)
+
+  /// Nro de operación de transferencia, lote de tarjeta, etc.
+  referencia String?
+
+  @@index([ventaId])
+  @@index([medio])
+}
+
+// ====================== Clientes y cuenta corriente ========================
+
+model Cliente {
+  id       String  @id @default(cuid())
+  nombre   String
+  telefono String?
+  email    String?
+  notas    String?
+
+  // Datos fiscales: también desde el día 1, por el mismo motivo que en Venta.
+  cuit         String?
+  razonSocial  String?
+  condicionIva CondicionIva @default(CONSUMIDOR_FINAL)
+  domicilio    String?
+
+  /// Saldo materializado. Positivo = el cliente debe.
+  /// La verdad auditable está en MovimientoCuentaCorriente.
+  saldo         Decimal @default(0) @db.Decimal(14, 2)
+  limiteCredito Decimal @default(0) @db.Decimal(14, 2)
+  permiteFiado  Boolean @default(false)
+
+  activo        Boolean  @default(true)
+  creadoEn      DateTime @default(now())
+  actualizadoEn DateTime @updatedAt
+
+  ventas      Venta[]
+  movimientos MovimientoCuentaCorriente[]
+
+  @@index([activo, nombre])
+  @@index([cuit])
+}
+
+/// Libro mayor de la cuenta corriente.
+model MovimientoCuentaCorriente {
+  id        String  @id @default(cuid())
+  clienteId String
+  cliente   Cliente @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+
+  tipo TipoMovimientoCuenta
+
+  /// Con signo: positivo aumenta la deuda, negativo la reduce.
+  monto           Decimal @db.Decimal(14, 2)
+  saldoResultante Decimal @db.Decimal(14, 2)
+
+  ventaId String?
+  venta   Venta?     @relation(fields: [ventaId], references: [id], onDelete: SetNull)
+  medio   MedioPago?
+
+  detalle   String?
+  usuarioId String?
+  usuario   Usuario? @relation(fields: [usuarioId], references: [id], onDelete: SetNull)
+  creadoEn  DateTime @default(now())
+
+  @@index([clienteId, creadoEn])
+  @@index([ventaId])
+}
+
+// ============================ Importaciones ================================
+
+model Importacion {
+  id          String     @id @default(cuid())
+  proveedorId String?
+  proveedor   Proveedor? @relation(fields: [proveedorId], references: [id], onDelete: SetNull)
+
+  archivoNombre String
+
+  /// SHA-256 del archivo: avisa si se sube dos veces el mismo.
+  archivoHash String?
+
+  estado EstadoImportacion @default(BORRADOR)
+
+  /// Mapeo columna-del-archivo -> campo-del-sistema usado en esta corrida.
+  mapeo Json
+
+  totalFilas      Int @default(0)
+  filasCrear      Int @default(0)
+  filasActualizar Int @default(0)
+  filasSinCambio  Int @default(0)
+  filasError      Int @default(0)
+
+  /// Tope de variación aceptada sin confirmación explícita (0.30 = 30%).
+  umbralVariacion Decimal @default(0.3) @db.Decimal(9, 4)
+
+  creadaPorId String
+  creadaPor   Usuario   @relation(fields: [creadaPorId], references: [id], onDelete: Restrict)
+  creadaEn    DateTime  @default(now())
+  aplicadaEn  DateTime?
+  revertidaEn DateTime?
+  error       String?
+
+  filas     FilaImportacion[]
+  historial HistorialPrecio[]
+
+  @@index([proveedorId, creadaEn])
+  @@index([estado])
+}
+
+model FilaImportacion {
+  id            String      @id @default(cuid())
+  importacionId String
+  importacion   Importacion @relation(fields: [importacionId], references: [id], onDelete: Cascade)
+
+  nroFila Int
+
+  /// Fila cruda del archivo, por si hay que depurar un caso raro.
+  crudo Json
+
+  codigoProveedor String?
+  codigoInterno   String?
+  nombreArchivo   String?
+
+  productoId String?
+  producto   Producto? @relation(fields: [productoId], references: [id], onDelete: SetNull)
+
+  accion AccionFilaImport @default(SIN_CAMBIO)
+
+  costoAnterior         Decimal? @db.Decimal(14, 4)
+  costoNuevo            Decimal? @db.Decimal(14, 4)
+  variacionPct          Decimal? @db.Decimal(9, 4)
+  precioListaPreview    Decimal? @db.Decimal(14, 2)
+  precioEfectivoPreview Decimal? @db.Decimal(14, 2)
+
+  /// El operador puede destildar filas puntuales en la previsualización.
+  incluida Boolean @default(true)
+  aplicada Boolean @default(false)
+  error    String?
+
+  @@unique([importacionId, nroFila])
+  @@index([importacionId, accion])
+}
+
+/// Recuerda cómo viene el Excel de cada proveedor: se mapea una vez, no todos los meses.
+model MapeoImportProveedor {
+  id          String    @id @default(cuid())
+  proveedorId String    @unique
+  proveedor   Proveedor @relation(fields: [proveedorId], references: [id], onDelete: Cascade)
+
+  mapeo            Json
+  hoja             String?
+  filaEncabezado   Int     @default(1)
+  separadorDecimal String  @default(",")
+  separadorMiles   String  @default(".")
+  delimitadorCsv   String  @default(";")
+
+  /// Muchos CSV de proveedores argentinos vienen en latin1, no en utf-8.
+  codificacion String @default("utf-8")
+
+  actualizadoEn DateTime @updatedAt
+}
+
+// ===================== Configuración y auditoría ===========================
+
+/// Clave/valor tipado con zod del lado de la aplicación: sinónimos de búsqueda,
+/// flags de comportamiento, datos del negocio.
+model Configuracion {
+  clave            String   @id
+  valor            Json
+  descripcion      String?
+  actualizadoEn    DateTime @updatedAt
+  actualizadoPorId String?
+}
+
+model Auditoria {
+  id        String   @id @default(cuid())
+  entidad   String // "Producto", "Venta", "Usuario", ...
+  entidadId String
+  accion    String // "CREAR" | "ACTUALIZAR" | "ANULAR" | "LOGIN" | ...
+  antes     Json?
+  despues   Json?
+  usuarioId String?
+  usuario   Usuario? @relation(fields: [usuarioId], references: [id], onDelete: SetNull)
+  ip        String?
+  creadoEn  DateTime @default(now())
+
+  @@index([entidad, entidadId, creadoEn])
+  @@index([usuarioId, creadoEn])
+}

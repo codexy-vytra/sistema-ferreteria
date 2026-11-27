@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    # Postgres real: los invariantes que importan (atomicidad, UNIQUE, triggers,
+    # CHECK) viven en el motor, asi que testearlos contra un mock no probaria nada.
+    #
+    # La version mayor sigue a la de produccion (Neon corre Postgres 18). Testear
+    # contra otra mayor deja pasar diferencias de comportamiento del motor, que es
+    # justo lo que estos tests existen para cubrir.
+    services:
+      # Dos instancias separadas, no dos bases en la misma: los tests de
+      # integracion vacian las tablas, y tienen que poder hacerlo sin tocar la
+      # base contra la que se corren las migraciones y el build.
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ferreteria
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      postgres_tests:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ferreteria
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/ferreteria
+      DIRECT_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ferreteria
+      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5433/ferreteria
+      AUTH_SECRET: secreto-solo-para-ci
+      TZ: America/Argentina/Buenos_Aires
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Generar cliente de Prisma
+        run: pnpm db:generate
+
+      - name: Aplicar migraciones
+        run: pnpm db:deploy
+
+      - name: Aplicar migraciones en la base de tests
+        run: pnpm db:deploy
+        env:
+          DIRECT_DATABASE_URL: postgres://postgres:postgres@localhost:5433/ferreteria
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint (incluye las reglas de capas)
+        run: pnpm lint
+
+      - name: Tests
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build

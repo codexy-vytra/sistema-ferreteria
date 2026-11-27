@@ -1,0 +1,41 @@
+#!/bin/sh
+#
+# Bloquea los push directos a main.
+#
+# La protección de ramas del lado de GitHub necesita plan Pro en repositorios
+# privados, así que la regla se aplica acá. El hook viaja con el repositorio
+# (`core.hooksPath = .githooks`, que configura el script `prepare` de pnpm),
+# así que vale también en un clon nuevo después de `pnpm install`.
+#
+# El flujo es: rama de trabajo -> push -> pull request -> CI en verde -> merge.
+#
+# Para una emergencia real: git push --no-verify
+
+RAMA_PROTEGIDA="main"
+
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+  case "$remote_ref" in
+    "refs/heads/$RAMA_PROTEGIDA")
+      cat >&2 <<EOF
+
+  ✗ Push directo a "$RAMA_PROTEGIDA" bloqueado.
+
+    main es la rama de producción: entra solo por pull request, con CI en verde.
+
+    Si ya commiteaste sobre main, movelo a una rama:
+
+      git branch mi-rama
+      git reset --hard origin/$RAMA_PROTEGIDA
+      git switch mi-rama
+      git push -u origin mi-rama
+      gh pr create --fill
+
+    Para una emergencia real: git push --no-verify
+
+EOF
+      exit 1
+      ;;
+  esac
+done
+
+exit 0

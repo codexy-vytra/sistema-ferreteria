@@ -1,0 +1,5 @@
+codigo,nombre,categoria,subcategoria,marca,medida,unidad,costo,margen,stock,stock_minimo
+1001,Cinta aisladora negra,Electricidad,Cintas aisladoras,Genérica,10 m,UN,450,80,24,6
+1002,Disco de corte metal,Herramientas eléctricas,Discos,Genérica,4 1/2,UN,900,70,40,10
+1003,Tornillo autoperforante punta mecha,Bulonería,Tornillos,Genérica,8 x 1,UN,35,120,500,100
+1004,Pintura látex interior blanco,Pinturería,Látex,Genérica,4 L,LT,9800,60,8,2

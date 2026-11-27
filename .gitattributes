@@ -1,0 +1,12 @@
+# Normaliza los finales de linea: LF en el repositorio, nativo en el checkout.
+* text=auto eol=lf
+
+# Binarios
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary
+*.xlsx binary
+
+# El lockfile no aporta nada en los diffs de revision.
+pnpm-lock.yaml linguist-generated=true -diff

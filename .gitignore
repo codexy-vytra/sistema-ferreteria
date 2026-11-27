@@ -1,0 +1,42 @@
+# dependencias
+node_modules/
+.pnpm-store/
+
+# build
+.next/
+out/
+build/
+dist/
+generated/
+
+# entorno
+.env
+.env.local
+.env.*.local
+.env.produccion
+
+# tests
+coverage/
+test-results/
+playwright-report/
+.vitest/
+
+# editores / SO
+.DS_Store
+Thumbs.db
+*.swp
+
+# varios
+*.log
+.vercel
+.turbo
+tsconfig.tsbuildinfo
+
+# Fixtures temporales de los tests de arquitectura (se borran solos).
+src/modules/__fx-*__/
+
+# La lista exportada para corregir a mano: se genera, no se versiona.
+docs/lista*.xlsx
+
+# Copias de seguridad de producción: tienen costos y no van al repositorio.
+respaldos/

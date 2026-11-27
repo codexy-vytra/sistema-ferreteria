@@ -1,0 +1,14 @@
+-- El color con el que la planilla escribe el renglon.
+--
+-- Donde el fondo es oscuro, la planilla escribe en blanco: la cinta
+-- antideslizante va sobre rojo con letra blanca, y las cintas para rejas
+-- sobre negro, tambien en blanco.
+--
+-- Hasta ahora la letra se elegia sola, comparando cual de las dos contrasta
+-- mas contra el fondo. Sobre el rojo puro las dos dan casi lo mismo --4,08
+-- la negra contra 4,00 la blanca-- asi que ganaba la negra y el renglon
+-- quedaba casi ilegible. Quien pinto la planilla ya resolvio ese caso: se
+-- le cree.
+--
+-- Vacio deja que se elija sola, que es lo correcto para los claros.
+ALTER TABLE "Producto" ADD COLUMN "colorLetra" TEXT;
