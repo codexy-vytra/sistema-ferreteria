@@ -16,7 +16,9 @@ export default async function Login({
   const { volver } = await searchParams
   // Solo se acepta una ruta interna: un `volver` con una URL completa sería
   // una redirección abierta a un sitio ajeno.
-  const destino = volver?.startsWith('/') && !volver.startsWith('//') ? volver : '/'
+  // También se rechaza la barra invertida: el navegador lee "/\sitio" como "//sitio".
+  const destino =
+    volver?.startsWith('/') && !volver.startsWith('//') && !volver.includes('\\') ? volver : '/'
 
   return (
     <main className="grid min-h-dvh place-items-center px-4 py-10">

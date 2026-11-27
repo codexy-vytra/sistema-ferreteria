@@ -12,3 +12,10 @@ allowBuilds:
   prisma: true # CLI de Prisma
   esbuild: true # binario de esbuild, lo usa Vitest
   unrs-resolver: true # resolutor nativo de modulos, lo usa ESLint
+
+# Versiones corregidas de dependencias de la CLI de Prisma con avisos de
+# seguridad (pnpm audit). Son saltos menores, compatibles.
+overrides:
+  mysql2: '>=3.22.0'
+  effect: '>=3.22.1'
+  fast-uri: '>=3.1.9'

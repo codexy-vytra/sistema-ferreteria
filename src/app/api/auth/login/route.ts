@@ -5,6 +5,7 @@ import { hasherBcrypt } from '@/modules/auth/infrastructure/hash.bcrypt'
 import { NOMBRE_COOKIE, tokensJose } from '@/modules/auth/infrastructure/jwt.jose'
 import { crearRepoUsuarios } from '@/modules/auth/infrastructure/usuario.prisma.repo'
 import { prisma } from '@/shared/db/prisma'
+import { CredencialesInvalidasError, UsuarioInactivoError } from '@/modules/auth/domain/errores'
 
 // bcrypt necesita el runtime de Node: en Edge no funciona.
 export const runtime = 'nodejs'
@@ -34,7 +35,13 @@ export async function POST(request: Request) {
   } catch (error) {
     // El mensaje del dominio ya está pensado para mostrarse: no distingue entre
     // usuario inexistente y contraseña incorrecta.
-    const mensaje = error instanceof Error ? error.message : 'No se pudo iniciar sesión'
-    return Response.json({ ok: false, error: mensaje }, { status: 401 })
+    // Sólo los errores de autenticación se muestran tal cual. Cualquier otro
+    // (la base caída, un bug) se registra en el servidor y no se le cuenta al
+    // que intenta entrar.
+    if (error instanceof CredencialesInvalidasError || error instanceof UsuarioInactivoError) {
+      return Response.json({ ok: false, error: error.message }, { status: 401 })
+    }
+    console.error('Error al iniciar sesión', error)
+    return Response.json({ ok: false, error: 'No se pudo iniciar sesión' }, { status: 500 })
   }
 }
